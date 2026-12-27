@@ -1,5 +1,7 @@
 # OSV MCP Server
 [![Trust Score](https://archestra.ai/mcp-catalog/api/badge/quality/StacklokLabs/osv-mcp)](https://archestra.ai/mcp-catalog/stackloklabs__osv-mcp)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-stackloklabs-osv-mcp-2f7b3910/badge.svg)](https://www.tensorblock.co/mcp/servers/github-stackloklabs-osv-mcp-2f7b3910)
+
 
 An MCP (Model Context Protocol) server that provides access to the
 [OSV (Open Source Vulnerabilities) database](https://osv.dev/).
