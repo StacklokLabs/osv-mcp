@@ -65,6 +65,21 @@ func getMCPServerPort() string {
 	return port
 }
 
+// getMaxBatchSize returns the maximum batch size from MCP_MAX_BATCH_SIZE.
+// If unset or invalid, it returns mcp.DefaultMaxBatchSize.
+func getMaxBatchSize() int {
+	envLimit := os.Getenv("MCP_MAX_BATCH_SIZE")
+	if envLimit == "" {
+		return mcp.DefaultMaxBatchSize
+	}
+	limit, err := strconv.Atoi(envLimit)
+	if err != nil || limit <= 0 || limit > mcp.DefaultMaxBatchSize {
+		log.Printf("Invalid MCP_MAX_BATCH_SIZE value (must be an integer between 1 and %d), using default %d", mcp.DefaultMaxBatchSize, mcp.DefaultMaxBatchSize)
+		return mcp.DefaultMaxBatchSize
+	}
+	return limit
+}
+
 // resolveVersion returns the server version to report to clients. It prefers
 // the version set by ldflags. Otherwise it falls back to the module version
 // recorded by `go install module@version`, and finally to "dev".
@@ -98,6 +113,7 @@ func main() {
 	mcpServer := mcp.NewServer(
 		mcp.WithOSVClient(osvClient),
 		mcp.WithVersion(resolveVersion(version, debug.ReadBuildInfo)),
+		mcp.WithMaxBatchSize(getMaxBatchSize()),
 	)
 
 	// Handle signals for graceful shutdown
