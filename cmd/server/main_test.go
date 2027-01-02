@@ -144,3 +144,33 @@ func TestGetTransportMode(t *testing.T) {
 		})
 	}
 }
+
+func TestGetMaxBatchSize(t *testing.T) {
+	t.Run("unset uses default", func(t *testing.T) {
+		t.Setenv("MCP_MAX_BATCH_SIZE", "")
+		require.NoError(t, os.Unsetenv("MCP_MAX_BATCH_SIZE"))
+		assert.Equal(t, mcp.DefaultMaxBatchSize, getMaxBatchSize())
+	})
+
+	tests := []struct {
+		name string
+		env  string
+		want int
+	}{
+		{name: "empty uses default", env: "", want: mcp.DefaultMaxBatchSize},
+		{name: "valid positive integer", env: "250", want: 250},
+		{name: "max allowed value", env: "1000", want: mcp.DefaultMaxBatchSize},
+		{name: "above ceiling uses default", env: "1001", want: mcp.DefaultMaxBatchSize},
+		{name: "overflow uses default", env: "999999999999999999999999", want: mcp.DefaultMaxBatchSize},
+		{name: "non-numeric uses default", env: "abc", want: mcp.DefaultMaxBatchSize},
+		{name: "zero uses default", env: "0", want: mcp.DefaultMaxBatchSize},
+		{name: "negative uses default", env: "-10", want: mcp.DefaultMaxBatchSize},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MCP_MAX_BATCH_SIZE", tt.env)
+			assert.Equal(t, tt.want, getMaxBatchSize())
+		})
+	}
+}

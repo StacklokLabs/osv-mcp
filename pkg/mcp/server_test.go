@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -492,4 +495,174 @@ func TestServerVersion(t *testing.T) {
 			assert.Equal(t, tt.want, msg.Result.ServerInfo.Version)
 		})
 	}
+}
+
+func makeTestBatchQueries(n int) []interface{} {
+	queries := make([]interface{}, n)
+	for i := range queries {
+		queries[i] = map[string]interface{}{
+			argPackageName: "pkg",
+			argEcosystem:   testEcosystem,
+			argVersion:     testVersion,
+		}
+	}
+	return queries
+}
+
+func TestHandleQueryVulnerabilitiesBatchLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		opts      []ServerOption
+		batchSize int
+		wantErr   string
+		wantLimit int
+	}{
+		{
+			name:      "default limit allows exact max",
+			batchSize: DefaultMaxBatchSize,
+			wantLimit: DefaultMaxBatchSize,
+		},
+		{
+			name:      "default limit rejects over max",
+			batchSize: DefaultMaxBatchSize + 1,
+			wantErr:   "contains 1001 queries, maximum allowed is 1000",
+			wantLimit: DefaultMaxBatchSize,
+		},
+		{
+			name:      "custom limit allows exact max",
+			opts:      []ServerOption{WithMaxBatchSize(2)},
+			batchSize: 2,
+			wantLimit: 2,
+		},
+		{
+			name:      "custom limit rejects over max",
+			opts:      []ServerOption{WithMaxBatchSize(2)},
+			batchSize: 3,
+			wantErr:   "contains 3 queries, maximum allowed is 2",
+			wantLimit: 2,
+		},
+		{
+			name:      "zero limit keeps default",
+			opts:      []ServerOption{WithMaxBatchSize(0)},
+			batchSize: 1,
+			wantLimit: DefaultMaxBatchSize,
+		},
+		{
+			name:      "negative limit keeps default",
+			opts:      []ServerOption{WithMaxBatchSize(-5)},
+			batchSize: 1,
+			wantLimit: DefaultMaxBatchSize,
+		},
+		{
+			name:      "over max limit keeps default",
+			opts:      []ServerOption{WithMaxBatchSize(DefaultMaxBatchSize + 1)},
+			batchSize: 1,
+			wantLimit: DefaultMaxBatchSize,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			called := false
+			mockClient := newMockOSVClient()
+			mockClient.queryBatchFunc = func(_ context.Context, req osv.QueryBatchRequest) (*osv.QueryBatchResponse, error) {
+				called = true
+				assert.Len(t, req.Queries, tt.batchSize)
+				return &osv.QueryBatchResponse{}, nil
+			}
+
+			opts := append([]ServerOption{WithOSVClient(mockClient)}, tt.opts...)
+			s := NewServer(opts...)
+			assert.Equal(t, tt.wantLimit, s.maxBatchSize)
+
+			tools := s.mcpServer.ListTools()
+			batchTool, ok := tools["query_vulnerabilities_batch"]
+			require.True(t, ok)
+			var schema struct {
+				Properties struct {
+					Queries struct {
+						MaxItems int `json:"maxItems"`
+					} `json:"queries"`
+				} `json:"properties"`
+			}
+			require.NoError(t, json.Unmarshal(batchTool.Tool.RawInputSchema, &schema))
+			assert.Equal(t, tt.wantLimit, schema.Properties.Queries.MaxItems)
+
+			request := mcp.CallToolRequest{}
+			request.Params.Arguments = map[string]interface{}{
+				"queries": makeTestBatchQueries(tt.batchSize),
+			}
+
+			result, err := s.handleQueryVulnerabilitiesBatch(context.Background(), request)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+
+			if tt.wantErr != "" {
+				assert.True(t, result.IsError)
+				assert.Contains(t, getTextContent(result), tt.wantErr)
+				assert.False(t, called, "OSV API should not be called when batch exceeds limit")
+				return
+			}
+
+			assert.False(t, result.IsError)
+			assert.True(t, called)
+		})
+	}
+}
+
+func TestHTTPStreamHandler(t *testing.T) {
+	t.Parallel()
+
+	s := NewServer(WithOSVClient(newMockOSVClient()))
+	handler := s.httpStreamHandler()
+
+	t.Run("GET /healthz returns 200 ok", func(t *testing.T) {
+		t.Parallel()
+
+		req := httptest.NewRequest(http.MethodGet, "http://localhost/healthz", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "text/plain; charset=utf-8", rec.Header().Get("Content-Type"))
+		assert.Equal(t, "ok\n", rec.Body.String())
+	})
+
+	t.Run("POST /healthz returns 405", func(t *testing.T) {
+		t.Parallel()
+
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/healthz", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	})
+
+	t.Run("POST /mcp serves initialize request", func(t *testing.T) {
+		t.Parallel()
+
+		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{` +
+			`"protocolVersion":"2025-06-18","capabilities":{},` +
+			`"clientInfo":{"name":"test","version":"0.0.1"}}}`)
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var msg struct {
+			Result struct {
+				ServerInfo struct {
+					Name string `json:"name"`
+				} `json:"serverInfo"`
+			} `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &msg))
+		assert.Equal(t, ServerName, msg.Result.ServerInfo.Name)
+	})
 }

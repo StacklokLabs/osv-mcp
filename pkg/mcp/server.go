@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -24,6 +25,10 @@ const (
 
 	// ServerPort is the port the MCP server will listen on
 	ServerPort = "8080"
+
+	// DefaultMaxBatchSize is the default maximum number of queries allowed in a
+	// single query_vulnerabilities_batch call, matching the OSV querybatch API limit.
+	DefaultMaxBatchSize = 1000
 )
 
 // Tool argument names shared by the query tools' input schemas and handlers.
@@ -38,16 +43,18 @@ const (
 
 // Server is an MCP server that provides OSV vulnerability information
 type Server struct {
-	mcpServer *server.MCPServer
-	osvClient osv.OSVClient
-	version   string
+	mcpServer    *server.MCPServer
+	osvClient    osv.OSVClient
+	version      string
+	maxBatchSize int
 }
 
 // NewServer creates a new OSV MCP server
 func NewServer(opts ...ServerOption) *Server {
 	s := &Server{
-		osvClient: osv.NewClient(),
-		version:   DefaultVersion,
+		osvClient:    osv.NewClient(),
+		version:      DefaultVersion,
+		maxBatchSize: DefaultMaxBatchSize,
 	}
 
 	for _, opt := range opts {
@@ -105,13 +112,14 @@ func NewServer(opts ...ServerOption) *Server {
 	queryBatchTool := mcp.NewToolWithRawSchema(
 		"query_vulnerabilities_batch",
 		"Query for vulnerabilities affecting multiple packages or commits at once",
-		json.RawMessage(`{
+		json.RawMessage(fmt.Sprintf(`{
 				"type": "object",
 				"properties": {
 					"queries": {
 						"type": "array",
 						"description": "Array of query objects",
 						"minItems": 1,
+						"maxItems": %d,
 						"items": {
 							"type": "object",
 							"properties": {
@@ -140,7 +148,7 @@ func NewServer(opts ...ServerOption) *Server {
 					}
 				},
 				"required": ["queries"]
-			}`),
+			}`, s.maxBatchSize)),
 	)
 	queryBatchTool.Title = "Query Vulnerabilities (Batch)"
 	queryBatchTool.Annotations = readOnlyAnnotations(queryBatchTool.Title)
@@ -188,6 +196,39 @@ func WithOSVClient(client osv.OSVClient) ServerOption {
 	}
 }
 
+// WithMaxBatchSize sets the maximum number of queries allowed in a single
+// query_vulnerabilities_batch call. Valid values are 1 to DefaultMaxBatchSize;
+// values outside that range leave the default.
+func WithMaxBatchSize(limit int) ServerOption {
+	return func(s *Server) {
+		if limit > 0 && limit <= DefaultMaxBatchSize {
+			s.maxBatchSize = limit
+		}
+	}
+}
+
+// httpStreamHandler returns an http.Handler serving the Streamable HTTP MCP
+// endpoint at /mcp and a liveness health check at /healthz.
+func (s *Server) httpStreamHandler() http.Handler {
+	streamSrv := server.NewStreamableHTTPServer(s.mcpServer,
+		// Every tool call is an independent OSV API query, so there's no
+		// session state to keep. Stateless mode matches MCP 2026-07-28,
+		// which removed protocol-level sessions.
+		server.WithStateLess(true),
+		server.WithHeartbeatInterval(30*time.Second),
+	)
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", streamSrv)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+
+	return mux
+}
+
 // ServeSSE starts the MCP server using SSE
 func (s *Server) ServeSSE(addr string) error {
 	log.Printf("WARNING: the SSE transport is deprecated by the MCP specification; use streamable-http instead")
@@ -200,16 +241,13 @@ func (s *Server) ServeSSE(addr string) error {
 func (s *Server) ServeHTTPStream(addr string) error {
 	log.Printf("Starting OSV MCP server (Streamable HTTP) on %s", addr)
 
-	httpSrv := server.NewStreamableHTTPServer(s.mcpServer,
-		server.WithEndpointPath("/mcp"),
-		// Every tool call is an independent OSV API query, so there's no
-		// session state to keep. Stateless mode matches MCP 2026-07-28,
-		// which removed protocol-level sessions.
-		server.WithStateLess(true),
-		server.WithHeartbeatInterval(30*time.Second),
-	)
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           s.httpStreamHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
-	return httpSrv.Start(addr)
+	return httpSrv.ListenAndServe()
 }
 
 // handleQueryVulnerability handles the query_vulnerability tool
@@ -253,6 +291,13 @@ func (s *Server) handleQueryVulnerabilitiesBatch(ctx context.Context, request mc
 	}
 	if len(queriesRaw) == 0 {
 		return mcp.NewToolResultError("Invalid 'queries' parameter: must contain at least one query"), nil
+	}
+	if len(queriesRaw) > s.maxBatchSize {
+		return mcp.NewToolResultError(fmt.Sprintf(
+			"Invalid 'queries' parameter: contains %d queries, maximum allowed is %d",
+			len(queriesRaw),
+			s.maxBatchSize,
+		)), nil
 	}
 
 	// Convert queries to QueryRequest objects

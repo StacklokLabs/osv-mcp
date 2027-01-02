@@ -75,13 +75,21 @@ The server can be configured using environment variables:
 - `MCP_TRANSPORT`: The transport mode for the server (default:
   `streamable-http`)
   - Supported values: `streamable-http`, `sse`
-  - `streamable-http` serves MCP at `/mcp`. The server is stateless and doesn't
-    issue an `Mcp-Session-Id`. It supports MCP protocol version `2026-07-28` and
-    earlier versions back to `2024-11-05`.
+  - `streamable-http` serves MCP at `/mcp` and a liveness health check at
+    `GET /healthz` (returning `200 OK` with body `ok`). The server is stateless
+    and doesn't issue an `Mcp-Session-Id`. It supports MCP protocol version
+    `2026-07-28` and earlier versions back to `2024-11-05`.
   - `sse` serves the legacy HTTP+SSE transport at `/sse` and `/message`. The MCP
     specification deprecates this transport, so use `streamable-http` for new
     deployments.
   - If set to any other value, the server exits with an error
+
+- `MCP_MAX_BATCH_SIZE`: Maximum number of queries allowed in a single
+  `query_vulnerabilities_batch` call (default: 1000, matching the OSV
+  `querybatch` API limit)
+  - Must be an integer between 1 and 1000
+  - If invalid or not set, the server logs a warning (when set) and falls back
+    to 1000
 
 Example:
 
